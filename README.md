@@ -14,4 +14,4 @@ Refund rules and order ownership are checked in code.
 Add your evaluation output here.
 
 ## Limitations
-Sample data only, no real login or refunds, and each message is handled without earlier chat context.
+Sample data only, no real login or refunds, and chat memory is lost when the app restarts.

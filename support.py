@@ -1,11 +1,13 @@
-"""Customer support triage: a router sends each message to a specialist agent."""
-import json, os, re
+"""Multi-agent support: a supervisor routes each message to one or more specialists."""
+import json, operator, os, re, uuid
+from typing import Annotated, TypedDict
 from openai import OpenAI
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import END, START, StateGraph
 import db
 
 MODEL = os.getenv("MODEL", "openai/gpt-oss-20b")
 REFUND_LIMIT, RETURN_DAYS = 5000, 7
-
 db.init()
 
 HELP = """Headphones not pairing: hold the power button 5 seconds until the light blinks, then pair again.
@@ -13,73 +15,179 @@ Monitor shows no signal: check the cable and select the correct input source.
 Keyboard or mouse not responding: replace the batteries and reconnect the USB receiver.
 App login problem: use 'Forgot password' on the login page."""
 
-ROUTER = """Classify the customer's message. Reply with JSON only:
-{"route": "billing|technical|human", "confidence": 0 to 1, "angry": true or false}
+ROUTER = """You are a support supervisor. Reply with JSON only:
+{"routes": ["chat", "billing", "technical" or "human"], "confidence": 0 to 1, "angry": true or false}
 billing: orders, delivery, payments, refunds. technical: product or app problems.
-human: asks for a person, legal or safety issues, or anything else."""
+chat: greetings, thanks, 'ok', small talk, general questions, or unclear messages.
+human: only if they ask for a person, or for legal, safety, fraud or account security issues.
+List every route the latest message needs, for example ["technical", "billing"]."""
 
-BILLING = """Read the billing message. Reply with JSON only:
-{"action": "status" or "refund" or "other", "order_id": "such as A101, or empty"}"""
+BILLING = """You are a billing agent. Use the tools to get facts and never guess.
+You can only list orders, check one order, request a refund or escalate. Never offer anything else.
+Amounts are in Indian rupees; copy them exactly. Reply in plain lines, no tables.
+Call request_refund only if the customer asked for a refund.
+If you need an order ID, ask for it or call list_my_orders.
+Call escalate if the tools cannot solve it. Reply briefly, about billing only."""
 
-TECH = f"""You are a technical support agent. Answer only from these notes:
+CHAT = """You are a friendly store support assistant. Reply naturally and briefly, using the earlier chat.
+You may answer general questions from general knowledge. If a message is unclear, ask what they need.
+You can help with orders, refunds and product problems. Never invent store policies, prices or order details,
+and never offer actions you cannot do."""
+
+TECH = f"""You are a technical support agent. Answer only the technical part, only from these notes:
 {HELP}
 If the notes do not cover the problem, reply with exactly: ESCALATE"""
 
+def tool(name, description, arg=None):
+    params = {"type": "object", "properties": {arg: {"type": "string"}} if arg else {},
+              "required": [arg] if arg else []}
+    return {"type": "function", "function": {"name": name, "description": description, "parameters": params}}
+
+TOOLS = [tool("list_my_orders", "List this customer's orders"),
+         tool("get_order", "Get one order", "order_id"),
+         tool("request_refund", "Request a refund for one order", "order_id"),
+         tool("escalate", "Hand over to a human", "reason")]
+
 _client = None
 
-def llm(system, user, json_mode=False):
+def client():
     global _client
     if _client is None:
         _client = OpenAI(api_key=os.environ["GROQ_API_KEY"],
                          base_url="https://api.groq.com/openai/v1", max_retries=5)
+    return _client
+
+def llm(system, user, json_mode=False):
     extra = {"response_format": {"type": "json_object"}} if json_mode else {}
-    r = _client.chat.completions.create(
+    r = client().chat.completions.create(
         model=MODEL, max_tokens=1500,
-        messages=[{"role": "system", "content": system},
-                  {"role": "user", "content": user}], **extra)
+        messages=[{"role": "system", "content": system}, {"role": "user", "content": user}], **extra)
     return r.choices[0].message.content.strip()
 
-def handoff(reason):
-    return {"agent": "human", "reply": f"I'm passing this to our support team ({reason})."}
+def chat(messages):
+    """One step of a tool-using agent."""
+    m = client().chat.completions.create(
+        model=MODEL, max_tokens=1500, messages=messages, tools=TOOLS).choices[0].message
+    reply = {"role": "assistant", "content": m.content or ""}
+    if m.tool_calls:
+        reply["tool_calls"] = [c.model_dump() for c in m.tool_calls]
+    return reply
 
-def billing(message, customer, call):
-    req = json.loads(call(BILLING, message, json_mode=True))
-    if req.get("action") not in ("status", "refund"):
-        return handoff("billing question needs a person")
-    order_id = str(req.get("order_id", "")).upper()
-    if not re.fullmatch(r"A\d{3}", order_id):
-        return {"agent": "billing", "reply": "Please send your request again with the order ID, such as A101."}
+def show(order):
+    return {**dict(order), "amount": f"Rs {order['amount']}"}
+
+def run_tool(name, args, customer):
+    """The customer comes from the app, never from the model. Refund rules live here."""
+    if name == "list_my_orders":
+        return [show(o) for o in db.all_rows("orders") if o["customer"] == customer]
+    order_id = str(args.get("order_id", "")).upper()
     order = db.get_order(order_id, customer)
     if not order:
-        return {"agent": "billing", "reply": "I can't find that order on your account."}
-    name = f"{order['item']} ({order_id})"
-    if req["action"] == "status":
-        return {"agent": "billing", "reply": f"Your {name} is {order['status']}."}
-    # Refund rules live in code, so a prompt cannot override them
+        return f"I can't find order {order_id} on your account. Please check the ID."
+    if name == "get_order":
+        return show(order)
+    label = f"{order['item']} ({order_id})"
     if order["status"] != "delivered":
-        return handoff("order not yet delivered")
+        return f"{label} has not been delivered yet, so it can't be refunded now."
     if order["days_ago"] > RETURN_DAYS:
-        return {"agent": "billing", "reply": f"{name} is past the {RETURN_DAYS}-day return window."}
+        return f"{label} is past the {RETURN_DAYS}-day return window."
     if order["amount"] > REFUND_LIMIT:
-        return handoff("refund needs manager approval")
+        return f"The refund for {label} needs manager approval."
     if not db.add_refund(order_id, order["amount"]):
-        return {"agent": "billing", "reply": f"A refund for {name} was already requested."}
-    return {"agent": "billing", "reply": f"Refund request created for {name}: Rs {order['amount']}."}
+        return f"A refund for {label} was already requested."
+    return f"Refund request created for {label}: Rs {order['amount']}."
 
-def handle(message, customer="asha", call=llm):
-    route = json.loads(call(ROUTER, message, json_mode=True))
+def bad_order_id(message):
+    words = message.strip(" .!?").split()
+    for i, word in enumerate(words):
+        if len(words) == 1 or (i and words[i - 1].lower() == "order"):
+            word = word.strip(" .,!?#")
+            if any(c.isdigit() for c in word) and not re.fullmatch(r"[Aa]\d{3}", word):
+                return f"'{word}' is not a valid order ID. Use A followed by 3 digits, such as A101."
+
+def billing_agent(context, customer, chat_step):
+    messages = [{"role": "system", "content": BILLING}, {"role": "user", "content": context}]
+    used, refunds, escalate = [], [], False
+    for _ in range(5):
+        reply = chat_step(messages)
+        messages.append(reply)
+        if not reply.get("tool_calls"):
+            # refund outcomes are worded by code, so the model cannot misstate them
+            return {"reply": " ".join(refunds) or reply["content"], "human": escalate, "tools": used}
+        for c in reply["tool_calls"]:
+            name = c["function"]["name"]
+            used.append(name)
+            if name == "escalate":
+                escalate, out = True, "Escalated. Tell the customer you cannot do this yourself."
+            elif name in ("list_my_orders", "get_order", "request_refund"):
+                out = run_tool(name, json.loads(c["function"]["arguments"] or "{}"), customer)
+                if name == "request_refund":
+                    refunds.append(out)
+                    escalate = escalate or "manager approval" in out
+            else:
+                out = "Unknown tool."
+            messages.append({"role": "tool", "tool_call_id": c["id"], "content": json.dumps(out)})
+    return {"reply": "I couldn't complete this.", "human": True, "tools": used}
+
+class State(TypedDict):
+    message: str
+    customer: str
+    history: Annotated[list, operator.add]
+    route: dict
+    result: dict
+
+def context(state):
+    past = "\n".join(state.get("history", [])[-6:])
+    return f"Earlier chat:\n{past}\n\nLatest message: {state['message']}"
+
+def router_node(state, config):
+    text = config["configurable"]["call"](ROUTER, context(state), json_mode=True)
+    return {"route": json.loads(text)}
+
+def specialists_node(state, config):
+    cfg, route = config["configurable"], state["route"]
+    routes = route.get("routes") or ["chat"]
     if route.get("angry"):
-        result = handoff("you sound upset and deserve a person")
+        routes = ["human"]
     elif route.get("confidence", 0) < 0.6:
-        result = handoff("I'm not sure how to help")
-    elif route.get("route") == "billing":
-        result = billing(message, customer, call)
-    elif route.get("route") == "technical":
-        answer = call(TECH, message)
-        result = handoff("no help article found") if "ESCALATE" in answer else {"agent": "technical", "reply": answer}
-    else:
-        result = handoff("this needs a person")
-    if result["agent"] == "human":
-        ticket = db.add_ticket(customer, message, result["reply"])
-        result["reply"] += f" Your ticket number is {ticket}."
-    return {**result, "route": route}
+        routes = ["chat"]
+    agents, replies, tools, human = [], [], [], False
+    for name in dict.fromkeys(routes):
+        if name == "chat":
+            replies.append(cfg["call"](CHAT, context(state)))
+        elif name == "technical":
+            answer = cfg["call"](TECH, context(state))
+            if "ESCALATE" in answer:
+                human = True
+            else:
+                replies.append(answer)
+        elif name == "billing":
+            wrong = bad_order_id(state["message"])
+            out = {"reply": wrong, "human": False, "tools": []} if wrong else \
+                billing_agent(context(state), state["customer"], cfg["chat"])
+            replies.append(out["reply"])
+            tools += out["tools"]
+            human = human or out["human"]
+        else:
+            name, human = "human", True
+        agents.append(name)
+    if human:
+        ticket = db.add_ticket(state["customer"], state["message"], "needs a person")
+        replies.append(f"I've passed this to our support team. Your ticket number is {ticket}.")
+    reply = "\n\n".join(r for r in replies if r)
+    return {"result": {"agent": " + ".join(agents), "reply": reply, "tools": tools},
+            "history": [f"Customer: {state['message']}", f"Support: {reply}"]}
+
+builder = StateGraph(State)
+builder.add_node("router", router_node)
+builder.add_node("specialists", specialists_node)
+builder.add_edge(START, "router")
+builder.add_edge("router", "specialists")
+builder.add_edge("specialists", END)
+graph = builder.compile(checkpointer=InMemorySaver())
+
+def handle(message, customer="asha", call=llm, chat_id=None, chat_step=chat):
+    config = {"configurable": {"thread_id": f"{customer}:{chat_id or uuid.uuid4()}",
+                               "call": call, "chat": chat_step}}
+    state = graph.invoke({"message": message, "customer": customer}, config)
+    return {**state["result"], "route": state["route"]}

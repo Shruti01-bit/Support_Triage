@@ -53,3 +53,22 @@ def add_ticket(customer, message, reason):
     with connect() as con:
         return con.execute("INSERT INTO tickets(customer, message, reason) VALUES(?,?,?)",
                            (customer, message, reason)).lastrowid
+
+def find_order(order_id):
+    """Staff lookup: any customer's order."""
+    with connect() as con:
+        return con.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
+
+def save_order(order_id, customer, item, amount, status, days_ago=0):
+    """Stores a new order. Returns (order, created); an existing order is never overwritten."""
+    delivered = f"-{int(days_ago)} days" if status == "delivered" else None
+    with connect() as con:
+        created = con.execute(
+            "INSERT OR IGNORE INTO orders VALUES(?,?,?,?,?,date('now',?))",
+            (order_id, customer.strip().lower(), item.strip(), int(amount), status, delivered)).rowcount == 1
+    return find_order(order_id), created
+
+def all_rows(table):
+    assert table in ("orders", "refunds", "tickets")
+    with connect() as con:
+        return [dict(r) for r in con.execute(f"SELECT * FROM {table}")]

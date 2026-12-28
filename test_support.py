@@ -7,22 +7,45 @@ def fresh_db(tmp_path, monkeypatch):
     monkeypatch.setattr(db, "PATH", str(tmp_path / "test.db"))
     db.init()
 
+def router(*routes):
+    def call(system, user, json_mode=False):
+        if json_mode:
+            return json.dumps({"routes": list(routes), "confidence": 0.9, "angry": False})
+        return "Check the cable."
+    return call
+
+def model(name, **args):
+    """A fake agent that uses one tool, then answers."""
+    def step(messages):
+        if messages[-1]["role"] == "tool":
+            return {"role": "assistant", "content": messages[-1]["content"]}
+        return {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "1", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]}
+    return step
+
 def refund(order_id, customer="asha"):
-    def fake(system, user, json_mode=False):
-        if system == support.ROUTER:
-            return json.dumps({"route": "billing", "confidence": 0.9, "angry": False})
-        return json.dumps({"action": "refund", "order_id": order_id})
-    return support.handle("refund", customer, call=fake)
+    return support.handle("refund", customer, call=router("billing"),
+                          chat_step=model("request_refund", order_id=order_id))
 
 def test_refund_once():
     assert "created" in refund("A101")["reply"]
     assert "already" in refund("A101")["reply"]
 
-def test_large_refund_opens_ticket():
-    assert "ticket number is 1" in refund("A102")["reply"]
-
-def test_old_order():
+def test_rules():
+    assert "ticket number" in refund("A102")["reply"]
     assert "past" in refund("A103")["reply"]
-
-def test_other_customers_order():
     assert "can't find" in refund("A101", "ravi")["reply"]
+
+def test_mixed_request_uses_two_agents():
+    r = support.handle("no signal, refund A101", call=router("technical", "billing"),
+                       chat_step=model("request_refund", order_id="A101"))
+    assert r["agent"] == "technical + billing"
+    assert "cable" in r["reply"] and "created" in r["reply"]
+
+def test_wrong_order_id():
+    r = support.handle("a2o2", call=router("billing"), chat_step=model("get_order"))
+    assert "not a valid" in r["reply"]
+
+def test_ok_does_not_open_ticket():
+    r = support.handle("OK", call=router("chat"))
+    assert r["agent"] == "chat" and db.all_rows("tickets") == []

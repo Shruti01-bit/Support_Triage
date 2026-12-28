@@ -19,10 +19,10 @@ CASES = {
 correct = total = 0
 for expected, messages in CASES.items():
     for m in messages:
-        got = json.loads(llm(ROUTER, m, json_mode=True)).get("route")
+        got = json.loads(llm(ROUTER, m, json_mode=True)).get("routes")
         total += 1
-        correct += got == expected
-        if got != expected:
+        correct += got == [expected]
+        if got != [expected]:
             print(f"MISS: {m!r} expected {expected}, got {got}")
         time.sleep(7)  # stay under free-tier rate limits
 print(f"Router accuracy: {correct}/{total}")
