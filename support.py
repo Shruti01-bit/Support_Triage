@@ -1,5 +1,5 @@
 """Multi-agent support: a supervisor routes each message to one or more specialists."""
-import json, operator, os, re, uuid
+import json, operator, os, re, time, uuid
 from typing import Annotated, TypedDict
 from openai import OpenAI
 from langgraph.checkpoint.memory import InMemorySaver
@@ -189,8 +189,19 @@ builder.add_edge("router", "specialists")
 builder.add_edge("specialists", END)
 graph = builder.compile(checkpointer=InMemorySaver())
 
-def handle(message, customer="asha", call=llm, chat_id=None, chat_step=chat):
+def run_graph(message, customer="asha", call=llm, chat_id=None, chat_step=chat):
     config = {"configurable": {"thread_id": f"{customer}:{chat_id or uuid.uuid4()}",
                                "call": call, "chat": chat_step}}
     state = graph.invoke({"message": message, "customer": customer}, config)
     return {**state["result"], "route": state["route"]}
+
+def handle(message, customer="asha", call=llm, chat_id=None, chat_step=chat):
+    """Runs the agents and logs what happened. Message text is not logged."""
+    start = time.time()
+    try:
+        result = run_graph(message, customer, call, chat_id, chat_step)
+    except Exception as e:
+        db.add_log("", "", time.time() - start, type(e).__name__)
+        raise
+    db.add_log(result["agent"], ", ".join(result["tools"]), time.time() - start, "")
+    return result

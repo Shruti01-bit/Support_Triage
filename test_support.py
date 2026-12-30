@@ -71,3 +71,8 @@ def test_ticket_reply():
     assert not db.reply_ticket(ticket, "Again")
     assert db.open_tickets() == []
     assert "Done." in db.get_messages("asha")[-1]["text"]
+
+def test_requests_are_logged():
+    support.handle("hi", call=router("chat"))
+    log = db.recent_logs()[0]
+    assert log["agents"] == "chat" and log["error"] == ""

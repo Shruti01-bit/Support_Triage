@@ -65,3 +65,15 @@ elif order_id:
 for title in ("orders", "refunds", "tickets"):
     st.subheader(title.title())
     st.dataframe(db.all_rows(title))
+
+st.subheader("Agent logs (last 100)")
+logs = db.recent_logs()
+if logs:
+    ok = [r["seconds"] for r in logs if not r["error"]]
+    a, b, c = st.columns(3)
+    a.metric("Requests", len(logs))
+    b.metric("Errors", len(logs) - len(ok))
+    c.metric("Avg seconds", round(sum(ok) / len(ok), 2) if ok else "-")
+    st.dataframe(logs)
+else:
+    st.caption("No requests yet.")

@@ -135,3 +135,16 @@ def reply_ticket(ticket_id, reply):
         customer = con.execute("SELECT customer FROM tickets WHERE id=?", (ticket_id,)).fetchone()["customer"]
     save_message(customer, "assistant", f"Reply from our team (ticket {ticket_id}): {reply}")
     return True
+
+def add_log(agents, tools, seconds, error):
+    with connect() as con:
+        con.execute("CREATE TABLE IF NOT EXISTS logs(created TEXT DEFAULT CURRENT_TIMESTAMP, "
+                    "agents TEXT, tools TEXT, seconds REAL, error TEXT)")
+        con.execute("INSERT INTO logs(agents, tools, seconds, error) VALUES(?,?,?,?)",
+                    (agents, tools, round(seconds, 2), error))
+
+def recent_logs():
+    with connect() as con:
+        if not con.execute("SELECT 1 FROM sqlite_master WHERE name='logs'").fetchone():
+            return []
+        return [dict(r) for r in con.execute("SELECT * FROM logs ORDER BY rowid DESC LIMIT 100")]
