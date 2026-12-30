@@ -74,7 +74,8 @@ def chat(messages):
     return reply
 
 def show(order):
-    return {**dict(order), "amount": f"Rs {order['amount']}"}
+    return {**dict(order), "amount": f"Rs {order['amount']}",
+            "refund_status": db.refund_status(order["id"]) or "none"}
 
 def run_tool(name, args, customer):
     """The customer comes from the app, never from the model. Refund rules live here."""
@@ -91,11 +92,14 @@ def run_tool(name, args, customer):
         return f"{label} has not been delivered yet, so it can't be refunded now."
     if order["days_ago"] > RETURN_DAYS:
         return f"{label} is past the {RETURN_DAYS}-day return window."
-    if order["amount"] > REFUND_LIMIT:
-        return f"The refund for {label} needs manager approval."
-    if not db.add_refund(order_id, order["amount"]):
-        return f"A refund for {label} was already requested."
-    return f"Refund request created for {label}: Rs {order['amount']}."
+    status = db.refund_status(order_id)
+    if status:
+        return f"A refund for {label} was already requested. Status: {status}."
+    status = "pending" if order["amount"] > REFUND_LIMIT else "approved"
+    db.add_refund(order_id, order["amount"], status)
+    if status == "pending":
+        return f"Your refund for {label} is waiting for staff approval."
+    return f"Refund request created and approved for {label}: Rs {order['amount']}."
 
 def bad_order_id(message):
     words = message.strip(" .!?").split()
@@ -123,7 +127,6 @@ def billing_agent(context, customer, chat_step):
                 out = run_tool(name, json.loads(c["function"]["arguments"] or "{}"), customer)
                 if name == "request_refund":
                     refunds.append(out)
-                    escalate = escalate or "manager approval" in out
             else:
                 out = "Unknown tool."
             messages.append({"role": "tool", "tool_call_id": c["id"], "content": json.dumps(out)})

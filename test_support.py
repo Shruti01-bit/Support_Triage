@@ -32,7 +32,7 @@ def test_refund_once():
     assert "already" in refund("A101")["reply"]
 
 def test_rules():
-    assert "ticket number" in refund("A102")["reply"]
+    assert "waiting for staff approval" in refund("A102")["reply"]
     assert "past" in refund("A103")["reply"]
     assert "can't find" in refund("A101", "ravi")["reply"]
 
@@ -57,3 +57,17 @@ def test_accounts_are_private():
     assert not db.check_login("meena", "wrong12")
     db.save_message("meena", "user", "hi")
     assert db.get_messages("ravi") == []
+
+def test_staff_approval():
+    refund("A102")
+    assert db.decide_refund("A102", True)
+    assert not db.decide_refund("A102", False)  # cannot be changed twice
+    assert db.refund_status("A102") == "approved"
+    assert "approved" in db.get_messages("asha")[-1]["text"]
+
+def test_ticket_reply():
+    ticket = db.add_ticket("asha", "change my address", "needs a person")
+    assert db.reply_ticket(ticket, "Done.")
+    assert not db.reply_ticket(ticket, "Again")
+    assert db.open_tickets() == []
+    assert "Done." in db.get_messages("asha")[-1]["text"]

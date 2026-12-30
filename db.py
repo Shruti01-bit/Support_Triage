@@ -35,6 +35,9 @@ def connect():
 def init():
     with connect() as con:
         con.executescript(SCHEMA)
+        # upgrade databases created before approvals existed
+        if "status" not in [c["name"] for c in con.execute("PRAGMA table_info(refunds)")]:
+            con.execute("ALTER TABLE refunds ADD COLUMN status TEXT DEFAULT 'approved'")
         for *row, days in SEED:
             con.execute("INSERT OR IGNORE INTO orders VALUES(?,?,?,?,?,date('now',?))",
                         (*row, None if days is None else f"-{days} days"))
@@ -45,11 +48,11 @@ def get_order(order_id, customer):
             "SELECT *, julianday(date('now')) - julianday(delivered_on) AS days_ago "
             "FROM orders WHERE id=? AND customer=?", (order_id, customer)).fetchone()
 
-def add_refund(order_id, amount):
+def add_refund(order_id, amount, status):
     """Returns False if this order already has a refund request."""
     with connect() as con:
-        return con.execute("INSERT OR IGNORE INTO refunds(order_id, amount) VALUES(?,?)",
-                           (order_id, amount)).rowcount == 1
+        return con.execute("INSERT OR IGNORE INTO refunds(order_id, amount, status) VALUES(?,?,?)",
+                           (order_id, amount, status)).rowcount == 1
 
 def add_ticket(customer, message, reason):
     with connect() as con:
@@ -97,3 +100,38 @@ def save_message(username, role, text):
 def get_messages(username):
     with connect() as con:
         return con.execute("SELECT role, text FROM messages WHERE username=? ORDER BY id", (username,)).fetchall()
+
+def refund_status(order_id):
+    with connect() as con:
+        row = con.execute("SELECT status FROM refunds WHERE order_id=?", (order_id,)).fetchone()
+    return row["status"] if row else None
+
+def pending_refunds():
+    with connect() as con:
+        return con.execute("SELECT r.order_id, r.amount, o.customer, o.item FROM refunds r "
+                           "JOIN orders o ON o.id=r.order_id WHERE r.status='pending'").fetchall()
+
+def decide_refund(order_id, approve):
+    """Changes a pending refund only, and tells the customer in their chat."""
+    status = "approved" if approve else "rejected"
+    with connect() as con:
+        if con.execute("UPDATE refunds SET status=? WHERE order_id=? AND status='pending'",
+                       (status, order_id)).rowcount != 1:
+            return False
+        customer = con.execute("SELECT customer FROM orders WHERE id=?", (order_id,)).fetchone()["customer"]
+    save_message(customer, "assistant", f"Your refund request for order {order_id} was {status} by our team.")
+    return True
+
+def open_tickets():
+    with connect() as con:
+        return con.execute("SELECT id, customer, message FROM tickets WHERE status='open' ORDER BY id").fetchall()
+
+def reply_ticket(ticket_id, reply):
+    """Closes an open ticket and posts the staff reply in the customer's chat."""
+    with connect() as con:
+        if con.execute("UPDATE tickets SET status='closed' WHERE id=? AND status='open'",
+                       (ticket_id,)).rowcount != 1:
+            return False
+        customer = con.execute("SELECT customer FROM tickets WHERE id=?", (ticket_id,)).fetchone()["customer"]
+    save_message(customer, "assistant", f"Reply from our team (ticket {ticket_id}): {reply}")
+    return True

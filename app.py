@@ -34,6 +34,8 @@ with st.sidebar:
     mine = [o for o in db.all_rows("orders") if o["customer"] == user]
     for o in mine:
         st.text(f"{o['id']}  {o['item']}  Rs {o['amount']}  ({o['status']})")
+        if refund := db.refund_status(o["id"]):
+            st.caption(f"Refund: {refund}")
     if not mine:
         st.caption("No orders yet.")
 

@@ -3,12 +3,43 @@ import streamlit as st
 import db
 
 db.init()
-st.title("Staff: Manage Orders")
-st.caption("For store employees. Enter an order ID to view it or add a new order.")
+st.title("Staff")
 password = os.getenv("STAFF_PASSWORD")
-if password and st.text_input("Password", type="password") != password:
+if not password:
+    st.error("Set STAFF_PASSWORD to use this page.")
+    st.stop()
+if st.text_input("Password", type="password") != password:
     st.stop()
 
+st.subheader("Refunds waiting for approval")
+pending = db.pending_refunds()
+if not pending:
+    st.caption("Nothing to approve.")
+for r in pending:
+    st.write(f"{r['order_id']}: {r['item']}, Rs {r['amount']}, customer {r['customer']}")
+    yes, no = st.columns(2)
+    if yes.button("Approve", key=f"yes-{r['order_id']}"):
+        db.decide_refund(r["order_id"], True)
+        st.rerun()
+    if no.button("Reject", key=f"no-{r['order_id']}"):
+        db.decide_refund(r["order_id"], False)
+        st.rerun()
+
+st.subheader("Open tickets")
+tickets = db.open_tickets()
+if not tickets:
+    st.caption("No open tickets.")
+for t in tickets:
+    st.text(f"Ticket {t['id']} from {t['customer']}: {t['message']}")
+    answer = st.text_input("Reply", key=f"reply-{t['id']}")
+    if st.button("Send and close", key=f"send-{t['id']}"):
+        if answer.strip():
+            db.reply_ticket(t["id"], answer.strip())
+            st.rerun()
+        else:
+            st.error("Write a reply first.")
+
+st.subheader("Find or add an order")
 order_id = st.text_input("Order ID (A followed by 3 digits)").strip().upper()
 if order_id and not re.fullmatch(r"A\d{3}", order_id):
     st.error("Not a valid order ID.")
@@ -19,7 +50,7 @@ elif order_id:
         st.table(dict(order))
     else:
         st.info("New order. Fill in the details to save it.")
-        customer = st.text_input("Customer who placed this order")
+        customer = st.text_input("Customer name")
         item = st.text_input("Item")
         amount = st.number_input("Amount (Rs)", min_value=1, value=500)
         status = st.selectbox("Status", ["shipped", "delivered"])
