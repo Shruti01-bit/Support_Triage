@@ -3,7 +3,8 @@ import streamlit as st
 import db
 
 db.init()
-st.title("Staff")
+st.title("Staff: Manage Orders")
+st.caption("For store employees. Enter an order ID to view it or add a new order.")
 password = os.getenv("STAFF_PASSWORD")
 if password and st.text_input("Password", type="password") != password:
     st.stop()
@@ -18,7 +19,7 @@ elif order_id:
         st.table(dict(order))
     else:
         st.info("New order. Fill in the details to save it.")
-        customer = st.text_input("Customer name")
+        customer = st.text_input("Customer who placed this order")
         item = st.text_input("Item")
         amount = st.number_input("Amount (Rs)", min_value=1, value=500)
         status = st.selectbox("Status", ["shipped", "delivered"])

@@ -49,3 +49,11 @@ def test_wrong_order_id():
 def test_ok_does_not_open_ticket():
     r = support.handle("OK", call=router("chat"))
     assert r["agent"] == "chat" and db.all_rows("tickets") == []
+
+def test_accounts_are_private():
+    assert db.register("meena", "secret1")
+    assert not db.register("meena", "other12")
+    assert db.check_login("meena", "secret1")
+    assert not db.check_login("meena", "wrong12")
+    db.save_message("meena", "user", "hi")
+    assert db.get_messages("ravi") == []

@@ -1,10 +1,12 @@
 """SQLite storage for orders, refunds and support tickets."""
-import os, sqlite3
+import hashlib, hmac, os, sqlite3
 from contextlib import contextmanager
 
 PATH = os.getenv("DB_PATH", "support.db")
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS users(username TEXT PRIMARY KEY, salt BLOB, hash BLOB);
+CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, username TEXT, role TEXT, text TEXT);
 CREATE TABLE IF NOT EXISTS orders(id TEXT PRIMARY KEY, customer TEXT, item TEXT,
   amount INTEGER, status TEXT, delivered_on TEXT);
 CREATE TABLE IF NOT EXISTS refunds(order_id TEXT PRIMARY KEY, amount INTEGER,
@@ -72,3 +74,26 @@ def all_rows(table):
     assert table in ("orders", "refunds", "tickets")
     with connect() as con:
         return [dict(r) for r in con.execute(f"SELECT * FROM {table}")]
+
+def _hash(password, salt):
+    return hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1)
+
+def register(username, password):
+    """Returns False if the username is taken. Only a salted hash is stored."""
+    salt = os.urandom(16)
+    with connect() as con:
+        return con.execute("INSERT OR IGNORE INTO users VALUES(?,?,?)",
+                           (username, salt, _hash(password, salt))).rowcount == 1
+
+def check_login(username, password):
+    with connect() as con:
+        row = con.execute("SELECT salt, hash FROM users WHERE username=?", (username,)).fetchone()
+    return bool(row) and hmac.compare_digest(row["hash"], _hash(password, row["salt"]))
+
+def save_message(username, role, text):
+    with connect() as con:
+        con.execute("INSERT INTO messages(username, role, text) VALUES(?,?,?)", (username, role, text))
+
+def get_messages(username):
+    with connect() as con:
+        return con.execute("SELECT role, text FROM messages WHERE username=? ORDER BY id", (username,)).fetchall()
